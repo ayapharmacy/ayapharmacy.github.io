@@ -1,4 +1,4 @@
-const CACHE = 'aya-v1';
+const CACHE = 'aya-v3';
 self.addEventListener('install', (event) => {
     self.skipWaiting();
 });
