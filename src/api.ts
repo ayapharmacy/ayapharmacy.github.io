@@ -2,6 +2,10 @@ import { createClient, type SupabaseClient, type User } from '@supabase/supabase
 
 export type Expense = { name: string; amount: number };
 export type DayRow = { day: string; sales: number; expenses: Expense[] };
+// دفعة واحدة على مطالبة: مبلغ + تاريخ الدفع
+// (مطالبة واحدة ممكن يكون عليها أكتر من دفعة، والدفع ممكن يكون كامل أو جزء)
+export type ClaimPayment = { id: string; amount: number; paid_on: string };
+
 export type ClaimRow = {
     id: string;
     company: string;
@@ -10,6 +14,7 @@ export type ClaimRow = {
     month: string; // أول يوم في شهر المبيعات
     due_date: string;
     settled: boolean;
+    payments: ClaimPayment[];
 };
 
 // الشهر بيتخزن في الداتابيز كتاريخ (أول يوم في الشهر)، والتطبيق بيشتغل بـ "YYYY-MM".
@@ -96,10 +101,10 @@ function seed(): { days: DayRow[]; claims: ClaimRow[] } {
         { day: iso(12), sales: 2870, expenses: [{ name: 'بضاعة', amount: 980 }] },
     ];
     const claims: ClaimRow[] = [
-        { id: 'c1', company: 'شركة النيل للأدوية', amount: 4200, kind: 'claim', month, due_date: iso(28), settled: false },
-        { id: 'c2', company: 'ابن سينا فارما', amount: 2800, kind: 'due', month, due_date: iso(8), settled: false },
-        { id: 'c3', company: 'فايزر مصر', amount: 6000, kind: 'claim', month, due_date: iso(2), settled: true },
-        { id: 'c4', company: 'أبو داوود', amount: 1500, kind: 'due', month, due_date: iso(20), settled: false },
+        { id: 'c1', company: 'شركة النيل للأدوية', amount: 4200, kind: 'claim', month, due_date: iso(28), settled: false, payments: [{ id: 'p1', amount: 1200, paid_on: iso(6) }] },
+        { id: 'c2', company: 'ابن سينا فارما', amount: 2800, kind: 'due', month, due_date: iso(8), settled: false, payments: [] },
+        { id: 'c3', company: 'فايزر مصر', amount: 6000, kind: 'claim', month, due_date: iso(2), settled: true, payments: [] },
+        { id: 'c4', company: 'أبو داوود', amount: 1500, kind: 'due', month, due_date: iso(20), settled: false, payments: [{ id: 'p2', amount: 500, paid_on: iso(10) }, { id: 'p3', amount: 400, paid_on: iso(13) }] },
     ];
     return { days, claims };
 }
@@ -121,12 +126,22 @@ function writeDemo(data: { days: DayRow[]; claims: ClaimRow[] }) {
 
 export async function fetchAll(): Promise<{ days: DayRow[]; claims: ClaimRow[] }> {
     if (demoMode) return readDemo();
-    const [days, claims] = await Promise.all([
+    const [days, claims, payments] = await Promise.all([
         db().from('days').select('day,sales,expenses').order('day'),
         db().from('claims').select('id,company,amount,kind,month,due_date,settled').order('due_date'),
+        db().from('claim_payments').select('id,claim_id,amount,paid_on').order('paid_on'),
     ]);
     if (days.error) throw days.error;
     if (claims.error) throw claims.error;
+    // لو جدول الدفعات لسه مش موجود، التطبيق يشتغل عادي من غير دفعات بدل ما يقع.
+    const byClaim = new Map<string, ClaimPayment[]>();
+    if (!payments.error) {
+        (payments.data ?? []).forEach((r: any) => {
+            const list = byClaim.get(r.claim_id) ?? [];
+            list.push({ id: r.id, amount: Number(r.amount), paid_on: r.paid_on });
+            byClaim.set(r.claim_id, list);
+        });
+    }
     return {
         days: (days.data ?? []).map((r: any) => ({ day: r.day, sales: Number(r.sales), expenses: (r.expenses ?? []) as Expense[] })),
         claims: (claims.data ?? []).map((r: any) => ({
@@ -137,6 +152,7 @@ export async function fetchAll(): Promise<{ days: DayRow[]; claims: ClaimRow[] }
             month: String(r.month).slice(0, 7),
             due_date: r.due_date,
             settled: r.settled,
+            payments: (byClaim.get(r.id) ?? []).slice().sort((a, b) => a.paid_on.localeCompare(b.paid_on)),
         })),
     };
 }
@@ -166,16 +182,46 @@ export async function removeDay(day: string): Promise<void> {
     if (error) throw error;
 }
 
-export async function createClaim(row: Omit<ClaimRow, 'id'>): Promise<void> {
+export async function createClaim(row: Omit<ClaimRow, 'id' | 'payments'>): Promise<void> {
     if (demoMode) {
         const data = readDemo();
         const id = `c${Date.now()}`;
-        writeDemo({ ...data, claims: [...data.claims, { ...row, id }] });
+        writeDemo({ ...data, claims: [...data.claims, { ...row, id, payments: [] }] });
         return;
     }
     const user = await getUser();
     if (!user) throw new Error('مش مسجل دخول');
     const { error } = await db().from('claims').insert({ user_id: user.id, ...row, month: monthStart(row.month) });
+    if (error) throw error;
+}
+
+/* ------------------------------ الدفعات ------------------------------ */
+
+/** يسجّل دفعة (كاملة أو جزء) على مطالبة، بتاريخ الدفع. */
+export async function addClaimPayment(claimId: string, amount: number, paidOn: string): Promise<void> {
+    if (demoMode) {
+        const data = readDemo();
+        const id = `p${Date.now()}`;
+        writeDemo({
+            ...data,
+            claims: data.claims.map((c) => (c.id === claimId ? { ...c, payments: [...(c.payments ?? []), { id, amount, paid_on: paidOn }] } : c)),
+        });
+        return;
+    }
+    const user = await getUser();
+    if (!user) throw new Error('مش مسجل دخول');
+    const { error } = await db().from('claim_payments').insert({ user_id: user.id, claim_id: claimId, amount, paid_on: paidOn });
+    if (error) throw error;
+}
+
+/** يشيل دفعة اتسجلت بالغلط. */
+export async function deleteClaimPayment(paymentId: string): Promise<void> {
+    if (demoMode) {
+        const data = readDemo();
+        writeDemo({ ...data, claims: data.claims.map((c) => ({ ...c, payments: (c.payments ?? []).filter((p) => p.id !== paymentId) })) });
+        return;
+    }
+    const { error } = await db().from('claim_payments').delete().eq('id', paymentId);
     if (error) throw error;
 }
 

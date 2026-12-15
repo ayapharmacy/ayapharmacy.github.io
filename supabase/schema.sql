@@ -67,3 +67,35 @@ create policy "claims: owner deletes" on public.claims for delete using (auth.ui
 grant usage on schema public to anon, authenticated;
 grant select, insert, update, delete on public.days   to authenticated;
 grant select, insert, update, delete on public.claims to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- الدفعات (2026-12-15): دفعة كاملة أو جزء على أي مطالبة، لكل دفعة تاريخها.
+-- جدول جديد لوحده، مفيش أي تغيير في جدول claims، فالمطالبات القديمة زي ما هي.
+-- المطالبة اللي عليها دفعات مجموعها = المبلغ بتتحسب «خلصت»، وأقل من كده «مدفوع جزء».
+-- ---------------------------------------------------------------------------
+
+create table if not exists public.claim_payments (
+  id         uuid          primary key default gen_random_uuid(),
+  user_id    uuid          not null references auth.users (id) on delete cascade,
+  claim_id   uuid          not null references public.claims (id) on delete cascade,
+  amount     numeric(12,2) not null check (amount > 0),
+  paid_on    date          not null default current_date,
+  created_at timestamptz   not null default now()
+);
+
+create index if not exists claim_payments_user_idx  on public.claim_payments (user_id, paid_on desc);
+create index if not exists claim_payments_claim_idx on public.claim_payments (claim_id);
+
+alter table public.claim_payments enable row level security;
+
+drop policy if exists "claim_payments: owner reads"   on public.claim_payments;
+drop policy if exists "claim_payments: owner writes"  on public.claim_payments;
+drop policy if exists "claim_payments: owner updates" on public.claim_payments;
+drop policy if exists "claim_payments: owner deletes" on public.claim_payments;
+
+create policy "claim_payments: owner reads"   on public.claim_payments for select using (auth.uid() = user_id);
+create policy "claim_payments: owner writes"  on public.claim_payments for insert with check (auth.uid() = user_id);
+create policy "claim_payments: owner updates" on public.claim_payments for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+create policy "claim_payments: owner deletes" on public.claim_payments for delete using (auth.uid() = user_id);
+
+grant select, insert, update, delete on public.claim_payments to authenticated;

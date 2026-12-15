@@ -1,4 +1,5 @@
 import type { ClaimRow, DayRow } from './api';
+import { claimPaid, claimRemaining } from './claims';
 import { dayLabel, diffDays, money, monthLabel, num, pctLabel, shortLabel, todayIso } from './helpers';
 
 export type ReportData = {
@@ -8,12 +9,15 @@ export type ReportData = {
     summary: { label: string; value: string }[];
     days: { date: string; sales: number; expenses: number; net: number; margin: string }[];
     expenseRows: { date: string; name: string; amount: number }[];
-    claimRows: { company: string; amount: number; month: string; due: string; state: string }[];
+    claimRows: { company: string; amount: number; paid: number; remaining: number; month: string; due: string; payments: string; state: string }[];
     totals: { sales: number; expenses: number; claims: number; net: number };
 };
 
 function claimState(claim: ClaimRow): string {
-    if (claim.settled) return 'خلصت';
+    const remaining = claimRemaining(claim);
+    if (remaining <= 0) return claim.kind === 'due' ? 'اتدفعت' : 'خلصت';
+    const paid = claimPaid(claim);
+    if (paid > 0) return `مدفوع جزء · باقي ${Math.round(remaining)}`;
     const left = diffDays(todayIso(), claim.due_date);
     if (left < 0) return `فات ميعادها ${Math.abs(left)} يوم`;
     if (left === 0) return 'ميعادها النهارده';
@@ -28,7 +32,8 @@ export function buildReport(month: string, days: DayRow[], claims: ClaimRow[]): 
     const expenses = monthDays.reduce((s, d) => s + d.expenses.reduce((x, e) => x + e.amount, 0), 0);
     const claimsTotal = monthClaims.reduce((s, c) => s + c.amount, 0);
     const net = sales - expenses - claimsTotal;
-    const openClaims = monthClaims.filter((c) => !c.settled).reduce((s, c) => s + c.amount, 0);
+    const openClaims = monthClaims.reduce((s, c) => s + claimRemaining(c), 0);
+    const collected = monthClaims.reduce((s, c) => s + claimPaid(c), 0);
 
     const summary = [
         { label: 'صافي الشهر', value: money(net) },
@@ -37,6 +42,7 @@ export function buildReport(month: string, days: DayRow[], claims: ClaimRow[]): 
         { label: 'الربح التشغيلي', value: money(sales - expenses) },
         { label: 'هامش الربح', value: pctLabel(net, sales) },
         { label: 'مطالبات الشركات', value: money(claimsTotal) },
+        { label: 'اتحصّل من المطالبات', value: money(collected) },
         { label: 'مطالبات لسه مفتوحة', value: money(openClaims) },
         { label: 'عدد الأيام المسجّلة', value: num(monthDays.length) },
     ];
@@ -52,7 +58,16 @@ export function buildReport(month: string, days: DayRow[], claims: ClaimRow[]): 
     const claimRows = monthClaims
         .slice()
         .sort((a, b) => a.due_date.localeCompare(b.due_date))
-        .map((c) => ({ company: c.company, amount: c.amount, month: monthLabel(c.month), due: shortLabel(c.due_date), state: claimState(c) }));
+        .map((c) => ({
+            company: c.company,
+            amount: c.amount,
+            paid: claimPaid(c),
+            remaining: claimRemaining(c),
+            month: monthLabel(c.month),
+            due: shortLabel(c.due_date),
+            payments: (c.payments ?? []).map((p) => `${num(p.amount)} (${shortLabel(p.paid_on)})`).join(' · '),
+            state: claimState(c),
+        }));
 
     return {
         month,
@@ -78,8 +93,8 @@ export function reportHtml(report: ReportData): string {
         ? report.expenseRows.map((e) => `<tr><td>${esc(e.date)}</td><td>${esc(e.name)}</td><td>${num(e.amount)}</td></tr>`).join('')
         : '<tr><td colspan="3" class="empty">مفيش مصاريف</td></tr>';
     const claimRows = report.claimRows.length
-        ? report.claimRows.map((c) => `<tr><td>${esc(c.company)}</td><td>${num(c.amount)}</td><td>${esc(c.month)}</td><td>${esc(c.due)}</td><td>${esc(c.state)}</td></tr>`).join('')
-        : '<tr><td colspan="5" class="empty">مفيش مطالبات</td></tr>';
+        ? report.claimRows.map((c) => `<tr><td>${esc(c.company)}</td><td>${num(c.amount)}</td><td>${num(c.paid)}</td><td>${num(c.remaining)}</td><td>${esc(c.payments) || '—'}</td><td>${esc(c.due)}</td><td>${esc(c.state)}</td></tr>`).join('')
+        : '<tr><td colspan="7" class="empty">مفيش مطالبات</td></tr>';
 
     return `
 <div class="rp" dir="rtl">
@@ -123,7 +138,7 @@ export function reportHtml(report: ReportData): string {
   <section>
     <h2>المطالبات</h2>
     <table>
-      <thead><tr><th>الشركة</th><th>المبلغ</th><th>شهر المطالبة</th><th>الميعاد</th><th>الحالة</th></tr></thead>
+      <thead><tr><th>الشركة</th><th>المبلغ</th><th>المدفوع</th><th>الباقي</th><th>الدفعات</th><th>الميعاد</th><th>الحالة</th></tr></thead>
       <tbody>${claimRows}</tbody>
     </table>
   </section>

@@ -91,7 +91,7 @@ export function reportSheets(report: {
     summary: { label: string; value: string }[];
     days: { date: string; sales: number; expenses: number; net: number; margin: string }[];
     expenseRows: { date: string; name: string; amount: number }[];
-    claimRows: { company: string; amount: number; month: string; due: string; state: string }[];
+    claimRows: { company: string; amount: number; paid: number; remaining: number; month: string; due: string; payments: string; state: string }[];
 }): Sheet[] {
     return [
         {
@@ -114,10 +114,10 @@ export function reportSheets(report: {
         },
         {
             name: 'المطالبات',
-            widths: [24, 14, 16, 16, 14],
+            widths: [24, 14, 14, 14, 34, 16, 20],
             rows: [
-                ['الشركة', 'المبلغ', 'شهر المطالبة', 'الميعاد', 'الحالة'],
-                ...report.claimRows.map((c) => [c.company, c.amount, c.month, c.due, c.state] as Cell[]),
+                ['الشركة', 'المبلغ', 'المدفوع', 'الباقي', 'الدفعات (المبلغ والتاريخ)', 'الميعاد', 'الحالة'],
+                ...report.claimRows.map((c) => [c.company, c.amount, c.paid, c.remaining, c.payments, c.due, c.state] as Cell[]),
             ],
         },
     ];

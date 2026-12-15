@@ -3,12 +3,20 @@ import * as api from './api';
 import { buildReport } from './report';
 import { invoiceText, parseQuickEntry, whatsappLink, type ParsedDay } from './quick';
 import type { ClaimRow, DayRow } from './api';
+import { claimPaid, claimRemaining, isClaimPartial, isLegacySettled, paymentsOf } from './claims';
 import {
     addDaysIso, currentMonth, dayLabel, daysWord, diffDays, lastMonths, money, monthLabel, num, parseAmount, pctLabel, shiftMonth, shortLabel, todayIso,
 } from './helpers';
 
 type Tab = 'month' | 'days' | 'claims' | 'dash';
-type SheetState = null | { kind: 'day'; day?: string; draft?: ParsedDay } | { kind: 'claim' } | { kind: 'voice' } | { kind: 'price' } | { kind: 'invoice' };
+type SheetState =
+    | null
+    | { kind: 'day'; day?: string; draft?: ParsedDay }
+    | { kind: 'claim' }
+    | { kind: 'pay'; claim: ClaimRow }
+    | { kind: 'voice' }
+    | { kind: 'price' }
+    | { kind: 'invoice' };
 
 const TODAY = todayIso();
 
@@ -81,7 +89,7 @@ function SplitBar({ parts }: { parts: { label: string; value: number; tone: stri
 
 function CompanyBars({ claims }: { claims: ClaimRow[] }) {
     const byCompany = new Map<string, number>();
-    claims.filter((c) => !c.settled).forEach((c) => byCompany.set(c.company, (byCompany.get(c.company) ?? 0) + c.amount));
+    claims.filter((c) => claimRemaining(c) > 0).forEach((c) => byCompany.set(c.company, (byCompany.get(c.company) ?? 0) + claimRemaining(c)));
     const rows = Array.from(byCompany.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
     if (!rows.length) return null;
     const max = Math.max(...rows.map((r) => r[1]), 1);
@@ -314,9 +322,10 @@ export default function App() {
         const inMonth = monthClaims;
         const claimsOnly = inMonth.filter((c) => c.kind === 'claim').reduce((s, c) => s + c.amount, 0);
         const duesOnly = inMonth.filter((c) => c.kind === 'due').reduce((s, c) => s + c.amount, 0);
-        const openAll = inMonth.filter((c) => !c.settled).reduce((s, c) => s + c.amount, 0);
-        const owedNow = data.claims.filter((c) => !c.settled && c.kind === 'due').reduce((s, c) => s + c.amount, 0);
-        const owedToMe = data.claims.filter((c) => !c.settled && c.kind === 'claim').reduce((s, c) => s + c.amount, 0);
+        // المفتوح = الباقي بعد الدفعات (مش المبلغ كله)
+        const openAll = inMonth.reduce((s, c) => s + claimRemaining(c), 0);
+        const owedNow = data.claims.filter((c) => c.kind === 'due').reduce((s, c) => s + claimRemaining(c), 0);
+        const owedToMe = data.claims.filter((c) => c.kind === 'claim').reduce((s, c) => s + claimRemaining(c), 0);
         return { sales, spent, operating: sales - spent, claimsOnly, duesOnly, openAll, owedNow, owedToMe, net: sales - spent - claimsOnly - duesOnly };
     }, [monthDays, monthClaims, data.claims, month]);
 
@@ -344,18 +353,20 @@ export default function App() {
     const showed = useMemo(() => monthly.slice(-period), [monthly, period]);
 
     const openClaims = useMemo(
-        () => data.claims.filter((c) => !c.settled).slice().sort((a, b) => a.due_date.localeCompare(b.due_date)),
+        () => data.claims.filter((c) => claimRemaining(c) > 0).slice().sort((a, b) => a.due_date.localeCompare(b.due_date)),
         [data.claims],
     );
     const dueSoon = openClaims.filter((c) => diffDays(TODAY, c.due_date) <= 10);
 
     const sortedClaims = useMemo(() => {
         const list = data.claims.slice().sort((a, b) => {
-            if (a.settled !== b.settled) return a.settled ? 1 : -1;
+            const aDone = claimRemaining(a) <= 0;
+            const bDone = claimRemaining(b) <= 0;
+            if (aDone !== bDone) return aDone ? 1 : -1;
             return a.due_date.localeCompare(b.due_date);
         });
-        if (claimFilter === 'open') return list.filter((c) => !c.settled);
-        if (claimFilter === 'done') return list.filter((c) => c.settled);
+        if (claimFilter === 'open') return list.filter((c) => claimRemaining(c) > 0);
+        if (claimFilter === 'done') return list.filter((c) => claimRemaining(c) <= 0);
         return list;
     }, [data.claims, claimFilter]);
 
@@ -382,7 +393,9 @@ export default function App() {
     }
 
     function claimState(claim: ClaimRow) {
-        if (claim.settled) return claim.kind === 'due' ? 'اتدفعت' : 'خلصت';
+        const remaining = claimRemaining(claim);
+        if (remaining <= 0) return claim.kind === 'due' ? 'اتدفعت' : 'خلصت';
+        if (isClaimPartial(claim)) return `باقي ${num(remaining)}`;
         const left = diffDays(TODAY, claim.due_date);
         if (left < 0) return `فات ميعادها ${daysWord(Math.abs(left))}`;
         if (left === 0) return 'ميعادها النهارده';
@@ -404,7 +417,7 @@ export default function App() {
         showToast(`اتشال ${dayLabel(day)}`);
     }
 
-    async function saveClaim(row: Omit<ClaimRow, 'id'>) {
+    async function saveClaim(row: Omit<ClaimRow, 'id' | 'payments'>) {
         setSheet(null);
         await api.createClaim(row);
         await refresh();
@@ -416,6 +429,36 @@ export default function App() {
         await api.updateClaim(claim.id, { settled: !claim.settled });
         await refresh();
         showToast(claim.settled ? 'رجعت مفتوحة' : claim.kind === 'due' ? 'اتسجل إنها اتدفعت' : 'اتسجل إن الشركة خدتها');
+    }
+
+    /** دفعة كاملة أو جزء: بتتسجل بتاريخها، ولو كملت المبلغ المطالبة بتتقفل. */
+    async function savePayment(claim: ClaimRow, amount: number, paidOn: string) {
+        setSheet(null);
+        await api.addClaimPayment(claim.id, amount, paidOn);
+        if (claimPaid(claim) + amount >= claim.amount - 0.005 && !claim.settled) {
+            await api.updateClaim(claim.id, { settled: true });
+        }
+        await refresh();
+        showToast(`اتسجلت دفعة ${money(amount)} · ${shortLabel(paidOn)}`);
+    }
+
+    async function payFull(claim: ClaimRow) {
+        const remaining = claimRemaining(claim);
+        if (remaining <= 0) return;
+        await api.addClaimPayment(claim.id, remaining, TODAY);
+        if (!claim.settled) await api.updateClaim(claim.id, { settled: true });
+        await refresh();
+        showToast(claim.kind === 'due' ? 'اتسجل إنها اتدفعت كاملة' : 'اتسجل إن الشركة خدتها كاملة');
+    }
+
+    async function removePayment(claim: ClaimRow, payment: api.ClaimPayment) {
+        if (!window.confirm(`تشيل دفعة ${money(payment.amount)} بتاريخ ${shortLabel(payment.paid_on)}؟`)) return;
+        await api.deleteClaimPayment(payment.id);
+        if (claim.settled && claimRemaining(claim) + payment.amount > 0.005) {
+            await api.updateClaim(claim.id, { settled: false });
+        }
+        await refresh();
+        showToast('اتشالت الدفعة');
     }
 
     async function removeClaim(claim: ClaimRow) {
@@ -536,7 +579,7 @@ export default function App() {
                                                 <span>{c.kind === 'due' ? 'عليا للشركة' : 'الشركة بتاخدها'} · على شهر {monthLabel(c.month)}</span>
                                             </div>
                                             <div className="reminder-side">
-                                                <b>{num(c.amount)}</b>
+                                                <b>{num(claimRemaining(c))}</b>
                                                 <span className={diffDays(TODAY, c.due_date) < 0 ? 'late' : ''}>{claimState(c)}</span>
                                             </div>
                                         </li>
@@ -681,32 +724,61 @@ export default function App() {
                         <section className="card">
                             <div className="card-head">
                                 <h2 className="card-title">مطالبات الشركات</h2>
-                                <span className="muted">{num(openClaims.reduce((s, c) => s + c.amount, 0))} لسه</span>
+                                <span className="muted">{num(openClaims.reduce((s, c) => s + claimRemaining(c), 0))} لسه</span>
                             </div>
                             {sortedClaims.length === 0 ? (
                                 <p className="empty">مفيش مطالبات هنا. اضغط + وضيف مطالبة.</p>
                             ) : (
                                 <ul className="claim-list">
-                                    {sortedClaims.map((claim) => (
-                                        <li key={claim.id} className={claim.settled ? 'is-done' : ''}>
-                                            <div className="claim-head">
-                                                <b>{claim.company}</b>
-                                                <span className={`pill${!claim.settled && diffDays(TODAY, claim.due_date) < 0 ? ' is-late' : ''}${claim.settled ? ' is-done' : ''}`}>
-                                                    {claimState(claim)}
-                                                </span>
-                                            </div>
-                                            <div className="claim-meta">
-                                                <span><b>{money(claim.amount)}</b> · {claim.kind === 'due' ? 'عليا للشركة' : 'الشركة بتاخدها'}</span>
-                                                <span>على شهر {monthLabel(claim.month)} · {claim.kind === 'due' ? 'بتتدفع' : 'بتتحصّل'} {shortLabel(claim.due_date)}</span>
-                                            </div>
-                                            <div className="claim-actions">
-                                                <button className="btn btn-small" type="button" onClick={() => toggleClaim(claim)}>
-                                                    {claim.settled ? 'رجّعها مفتوحة' : claim.kind === 'due' ? 'دفعتها' : 'الشركة خدتها'}
-                                                </button>
-                                                <button className="btn btn-small btn-danger" type="button" onClick={() => { if (window.confirm('تشيل المطالبة دي؟')) removeClaim(claim); }}>حذف</button>
-                                            </div>
-                                        </li>
-                                    ))}
+                                    {sortedClaims.map((claim) => {
+                                        const paid = claimPaid(claim);
+                                        const remaining = claimRemaining(claim);
+                                        const done = remaining <= 0;
+                                        const partial = isClaimPartial(claim);
+                                        return (
+                                            <li key={claim.id} className={done ? 'is-done' : ''}>
+                                                <div className="claim-head">
+                                                    <b>{claim.company}</b>
+                                                    <span className={`pill${!done && diffDays(TODAY, claim.due_date) < 0 ? ' is-late' : ''}${done ? ' is-done' : ''}${partial ? ' is-partial' : ''}`}>
+                                                        {claimState(claim)}
+                                                    </span>
+                                                </div>
+                                                <div className="claim-meta">
+                                                    <span><b>{money(claim.amount)}</b> · {claim.kind === 'due' ? 'عليا للشركة' : 'الشركة بتاخدها'}</span>
+                                                    <span>على شهر {monthLabel(claim.month)} · {claim.kind === 'due' ? 'بتتدفع' : 'بتتحصّل'} {shortLabel(claim.due_date)}</span>
+                                                </div>
+                                                {paid > 0 && (
+                                                    <div className="claim-pay">
+                                                        <div className="pay-line">
+                                                            <span>دفعت <b>{money(paid)}</b></span>
+                                                            <span>باقي <b>{money(remaining)}</b></span>
+                                                        </div>
+                                                        <ul className="pay-list">
+                                                            {paymentsOf(claim).map((p) => (
+                                                                <li key={p.id}>
+                                                                    <span className="pay-amount">{money(p.amount)}</span>
+                                                                    <span className="pay-date">{dayLabel(p.paid_on)}</span>
+                                                                    <button type="button" className="pay-del" aria-label="امسح الدفعة" onClick={() => removePayment(claim, p)}>×</button>
+                                                                </li>
+                                                            ))}
+                                                        </ul>
+                                                    </div>
+                                                )}
+                                                <div className="claim-actions">
+                                                    {remaining > 0 && (
+                                                        <>
+                                                            <button className="btn btn-small btn-primary" type="button" onClick={() => payFull(claim)}>دفعت الكل</button>
+                                                            <button className="btn btn-small" type="button" onClick={() => setSheet({ kind: 'pay', claim })}>دفعت جزء</button>
+                                                        </>
+                                                    )}
+                                                    {isLegacySettled(claim) && (
+                                                        <button className="btn btn-small" type="button" onClick={() => toggleClaim(claim)}>رجّعها مفتوحة</button>
+                                                    )}
+                                                    <button className="btn btn-small btn-danger" type="button" onClick={() => { if (window.confirm('تشيل المطالبة دي؟')) removeClaim(claim); }}>حذف</button>
+                                                </div>
+                                            </li>
+                                        );
+                                    })}
                                 </ul>
                             )}
                         </section>
@@ -750,6 +822,13 @@ export default function App() {
             {sheet?.kind === 'invoice' && <InvoiceSheet onClose={() => setSheet(null)} />}
             {sheet?.kind === 'claim' && (
                 <ClaimSheet defaultMonth={month} onClose={() => setSheet(null)} onSave={saveClaim} />
+            )}
+            {sheet?.kind === 'pay' && (
+                <PaymentSheet
+                    claim={sheet.claim}
+                    onClose={() => setSheet(null)}
+                    onSave={(amount, paidOn) => savePayment(sheet.claim, amount, paidOn)}
+                />
             )}
 
             {toast && <div className="toast">{toast}</div>}
@@ -1070,7 +1149,7 @@ function DaySheet({ initial, draft, onClose, onSave, onDelete }: {
 function ClaimSheet({ defaultMonth, onClose, onSave }: {
     defaultMonth: string;
     onClose: () => void;
-    onSave: (row: Omit<ClaimRow, 'id'>) => void;
+    onSave: (row: Omit<ClaimRow, 'id' | 'payments'>) => void;
 }) {
     const [company, setCompany] = useState('');
     const [companies] = useState<string[]>(loadCompanies);
@@ -1125,6 +1204,57 @@ function ClaimSheet({ defaultMonth, onClose, onSave }: {
                 {error && <p className="form-message">{error}</p>}
                 <div className="form-actions">
                     <button className="btn btn-primary" type="submit">احفظ المطالبة</button>
+                </div>
+            </form>
+        </Sheet>
+    );
+}
+
+function PaymentSheet({ claim, onClose, onSave }: {
+    claim: ClaimRow;
+    onClose: () => void;
+    onSave: (amount: number, paidOn: string) => void;
+}) {
+    const paid = claimPaid(claim);
+    const remaining = claimRemaining(claim);
+    const [amount, setAmount] = useState(String(remaining));
+    const [paidOn, setPaidOn] = useState(todayIso());
+    const [error, setError] = useState('');
+
+    function submit(event: React.FormEvent) {
+        event.preventDefault();
+        const value = parseAmount(amount);
+        if (value === null || value <= 0) { setError('اكتب المبلغ اللي دفعته.'); return; }
+        if (value > remaining + 0.005) { setError(`المبلغ أكبر من الباقي (${money(remaining)}).`); return; }
+        if (!paidOn) { setError('اختار تاريخ الدفع.'); return; }
+        onSave(value, paidOn);
+    }
+
+    return (
+        <Sheet title="دفعة على المطالبة" onClose={onClose}>
+            <form className="form" onSubmit={submit}>
+                <div className="pay-summary">
+                    <div><span>المطالبة</span><b>{claim.company}</b></div>
+                    <div><span>المبلغ</span><b>{money(claim.amount)}</b></div>
+                    <div><span>مدفوع قبل كده</span><b>{money(paid)}</b></div>
+                    <div className="is-left"><span>الباقي</span><b>{money(remaining)}</b></div>
+                </div>
+                <label className="field">
+                    <span>المبلغ اللي دفعته (جنيه)</span>
+                    <input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0" />
+                </label>
+                <div className="chips">
+                    <button type="button" className="chip" onClick={() => setAmount(String(remaining))}>الباقي كله</button>
+                    <button type="button" className="chip" onClick={() => setAmount(String(Math.round(remaining / 2)))}>نصه</button>
+                </div>
+                <label className="field">
+                    <span>تاريخ الدفع</span>
+                    <input type="date" value={paidOn} onChange={(e) => setPaidOn(e.target.value)} required />
+                </label>
+                <p className="note small">الدفعة بتتسجل بتاريخها، ولو كمّلت المبلغ المطالبة بتتقفل لوحدها.</p>
+                {error && <p className="form-message">{error}</p>}
+                <div className="form-actions">
+                    <button className="btn btn-primary" type="submit">سجّل الدفعة</button>
                 </div>
             </form>
         </Sheet>
